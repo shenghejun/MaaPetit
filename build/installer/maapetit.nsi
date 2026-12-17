@@ -10,6 +10,12 @@ InstallDirRegKey HKCU "Software\MaaPetit" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MaaPetit"
+!ifndef APP_PROJECT
+  !define APP_PROJECT "MaaPetit"
+!endif
+!ifndef RUN_REG_KEY
+  !define RUN_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!endif
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 !define MUI_ABORTWARNING
@@ -17,6 +23,10 @@ SetCompressor /SOLID lzma
 !define MUI_FINISHPAGE_RUN "$INSTDIR\MaaPetit.exe"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
+; The built-in page rejects A:/ before .onVerifyInstDir. Read its raw edit on
+; leave, normalize it, then retain both our policy and NSIS's disk-space check.
+!define MUI_DIRECTORYPAGE_VERIFYONLEAVE
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -31,17 +41,86 @@ LangString StartMenu ${LANG_SIMPCHINESE} "开始菜单快捷方式"
 LangString StartMenu ${LANG_ENGLISH} "Start menu shortcut"
 LangString Desktop ${LANG_SIMPCHINESE} "桌面快捷方式"
 LangString Desktop ${LANG_ENGLISH} "Desktop shortcut"
-LangString Running ${LANG_SIMPCHINESE} "MaaPetit 或其内置 Python 正在运行。请先关闭程序，再继续安装或卸载。"
-LangString Running ${LANG_ENGLISH} "MaaPetit or its embedded Python runtime is running. Close it before installing or uninstalling."
+LangString Running ${LANG_SIMPCHINESE} "MaaPetit、maapetitd 或内置 Python 正在运行。请先关闭程序，再继续安装或卸载。"
+LangString Running ${LANG_ENGLISH} "MaaPetit, maapetitd or the embedded Python runtime is running. Close it before installing or uninstalling."
 LangString InvalidPath ${LANG_SIMPCHINESE} "请选择独立的用户可写目录。不能使用磁盘根目录、系统临时目录或 Program Files。"
 LangString InvalidPath ${LANG_ENGLISH} "Choose a separate writable user folder, outside drive roots, Temp and Program Files."
-LangString KeepData ${LANG_SIMPCHINESE} "是否同时删除本目录中的配置、缓存和日志？选择“否”保留用户数据（推荐）。"
-LangString KeepData ${LANG_ENGLISH} "Also delete configuration, cache and logs in this folder? Choose No to keep your data (recommended)."
+LangString KeepData ${LANG_SIMPCHINESE} "是否同时删除本目录中的配置、缓存、日志、诊断导出包，以及当前 Windows 账户下 MaaPetit 共享的系统凭据与配置加密主密钥（若有便携版共存请选择“否”）？选择“否”保留用户数据（推荐）。"
+LangString KeepData ${LANG_ENGLISH} "Also delete configuration, cache, logs, debug exports, and shared MaaPetit credentials & config master key in this Windows account (choose No if you also use a portable copy)? Choose No to keep your data (recommended)."
+LangString CleanupWarning ${LANG_SIMPCHINESE} "未能自动完成部分自启动计划任务或凭据清理（例如取消了管理员权限确认，或主程序已缺失）。卸载将继续进行；如需彻底清理，请参阅文档中的卸载 FAQ。"
+LangString CleanupWarning ${LANG_ENGLISH} "Some scheduled autostart tasks or credentials could not be cleaned automatically (for example, elevation was cancelled or MaaPetit.exe was missing). Uninstall will continue; see the uninstall FAQ for manual cleanup steps."
 
-; GetFullPathName normalizes .. and trailing separators before checking roots.
+; Unlike NSIS GetFullPathName, the Win32 API accepts directories not yet on disk.
+; Stack input/output; all registers and the incoming error flag are preserved.
+!macro DefineNormalizePath PREFIX
+Function ${PREFIX}NormalizePath
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $4 0
+  ${If} ${Errors}
+    StrCpy $4 1
+  ${EndIf}
+  System::Call 'kernel32::GetFullPathNameW(w r0, i ${NSIS_MAX_STRLEN}, w .r2, p 0) i.r1'
+  ${If} $1 > 0
+  ${AndIf} $1 < ${NSIS_MAX_STRLEN}
+    StrCpy $0 $2
+    ${Do}
+      StrLen $1 $0
+      ${If} $1 <= 3
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $3 $0 1 -1
+      ${If} $3 != "\"
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 - 1
+      StrCpy $0 $0 $1
+    ${Loop}
+  ${Else}
+    StrCpy $0 ""
+  ${EndIf}
+  ${If} $4 = 1
+    SetErrors
+  ${Else}
+    ClearErrors
+  ${EndIf}
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+!macroend
+!insertmacro DefineNormalizePath ""
+!insertmacro DefineNormalizePath "un."
+
 !macro SafeDirectory PREFIX
 Function ${PREFIX}VerifyDirectory
-  GetFullPathName $0 "$INSTDIR"
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $4 "$INSTDIR"
+  StrCmp $4 "" invalid
+  System::Call 'shlwapi::PathGetDriveNumberW(w r4) i.r2'
+  ${If} $2 < 0
+    Goto invalid
+  ${EndIf}
+  StrCpy $2 $4 1 1
+  StrCmp $2 ":" 0 invalid
+  StrCpy $2 $4 1 2
+  ${If} $2 != "\"
+  ${AndIf} $2 != "/"
+    Goto invalid
+  ${EndIf}
+  Push $4
+  Call ${PREFIX}NormalizePath
+  Pop $0
   !if "${PREFIX}" == "un."
     ${un.GetRoot} "$0" $1
   !else
@@ -52,25 +131,187 @@ Function ${PREFIX}VerifyDirectory
   StrCmp $0 "$1" invalid
   StrCpy $2 $0 2
   StrCmp $2 "\\" invalid
-  !insertmacro RejectTree "$TEMP"
-  !insertmacro RejectTree "$PROGRAMFILES"
-  !insertmacro RejectTree "$PROGRAMFILES64"
-  !insertmacro RejectTree "$WINDIR"
+  !insertmacro RejectTree "${PREFIX}" "$TEMP"
+  !insertmacro RejectTree "${PREFIX}" "$PROGRAMFILES"
+  !insertmacro RejectTree "${PREFIX}" "$PROGRAMFILES64"
+  !insertmacro RejectTree "${PREFIX}" "$WINDIR"
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+  ClearErrors
   Return
 invalid:
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
   SetErrors
 FunctionEnd
 !macroend
-!macro RejectTree DIR
-  GetFullPathName $2 "${DIR}"
-  StrCmp $0 $2 invalid
-  StrCpy $2 "$2\"
-  StrLen $3 $2
-  StrCpy $3 $0 $3
-  StrCmp $3 $2 invalid
+; $0 is the normalized candidate, $2 a normalized protected tree.
+!macro RejectNormalizedTree
+  ${If} $2 != ""
+    StrCmp $0 $2 invalid
+    StrCpy $3 "$2\"
+    StrLen $5 $3
+    StrCpy $5 $0 $5
+    StrCmp $5 $3 invalid
+  ${EndIf}
+!macroend
+!macro RejectTree PREFIX DIR
+  Push "${DIR}"
+  Call ${PREFIX}NormalizePath
+  Pop $2
+  !insertmacro RejectNormalizedTree
+  ${If} $2 != ""
+    ; Test both aliases, since an existing parent can have an 8.3 spelling.
+    StrCpy $4 $2
+    System::Call 'kernel32::GetLongPathNameW(w r4, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
+    ${If} $3 > 0
+    ${AndIf} $3 < ${NSIS_MAX_STRLEN}
+      Push $2
+      Call ${PREFIX}NormalizePath
+      Pop $2
+      !insertmacro RejectNormalizedTree
+    ${EndIf}
+    System::Call 'kernel32::GetShortPathNameW(w r4, w .r2, i ${NSIS_MAX_STRLEN}) i.r3'
+    ${If} $3 > 0
+    ${AndIf} $3 < ${NSIS_MAX_STRLEN}
+      Push $2
+      Call ${PREFIX}NormalizePath
+      Pop $2
+      !insertmacro RejectNormalizedTree
+    ${EndIf}
+  ${EndIf}
 !macroend
 !insertmacro SafeDirectory ""
 !insertmacro SafeDirectory "un."
+
+; Accept raw input only before it reaches the special $INSTDIR variable: NSIS
+; strips '/' when that variable is expanded. Both entry points use this setter.
+!macro DefineInstallDirectoryInput
+Function SetInstallDirectory
+  Exch $0
+  Push $1
+  Push $2
+  System::Call 'shlwapi::PathGetDriveNumberW(w r0) i.r1'
+  ${If} $1 < 0
+    Goto invalid_input
+  ${EndIf}
+  StrCpy $1 $0 1 1
+  StrCmp $1 ":" 0 invalid_input
+  StrCpy $1 $0 1 2
+  ${If} $1 != "\"
+  ${AndIf} $1 != "/"
+    Goto invalid_input
+  ${EndIf}
+  Push $0
+  Call NormalizePath
+  Pop $0
+  StrCmp $0 "" invalid_input
+  StrCpy $INSTDIR $0
+  ; Do not accept a target changed by NSIS's remaining filename filtering.
+  StrCmp $INSTDIR $0 0 invalid_input
+  Call VerifyDirectory
+  Goto input_done
+invalid_input:
+  SetErrors
+input_done:
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Function InitInstallDirectory
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  ; $CMDLINE no longer contains /D=. Windows retains the original command line.
+  System::Call 'kernel32::GetCommandLineW() p.r0'
+  System::Call 'kernel32::lstrlenW(p r0) i.r1'
+  ${If} $1 >= ${NSIS_MAX_STRLEN}
+    SetErrors
+    Goto command_done
+  ${EndIf}
+  System::Call '*$0(&w${NSIS_MAX_STRLEN}.r0)'
+  StrCpy $2 0
+  ; Skip the executable, then whole space-delimited or quoted arguments. Like
+  ; NSIS, /D= is case-sensitive, unquoted and consumes the rest (including spaces).
+skip_argument:
+  StrCpy $1 " "
+  StrCpy $3 $0 1 $2
+  ${If} $3 == '$\"'
+    StrCpy $1 '$\"'
+    IntOp $2 $2 + 1
+  ${EndIf}
+skip_character:
+  StrCpy $3 $0 1 $2
+  StrCmp $3 "" no_directory_argument
+  IntOp $2 $2 + 1
+  StrCmp $3 $1 next_argument
+  Goto skip_character
+next_argument:
+  StrCpy $3 $0 1 $2
+  StrCmp $3 "" no_directory_argument
+  ${If} $3 == " "
+    IntOp $2 $2 + 1
+    Goto next_argument
+  ${EndIf}
+  StrCpy $3 $0 3 $2
+  StrCmp $3 "/D=" directory_argument
+  Goto skip_argument
+directory_argument:
+  IntOp $2 $2 + 3
+  StrCpy $0 $0 "" $2
+  Push $0
+  Call SetInstallDirectory
+  Goto command_done
+no_directory_argument:
+  ClearErrors
+command_done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+!macroend
+!insertmacro DefineInstallDirectoryInput
+
+Function DirectoryLeave
+  Push $0
+  Push $1
+  ; Read the control itself, not the already filtered $INSTDIR.
+  System::Call 'user32::GetWindowTextLengthW(p $mui.DirectoryPage.Directory) i.r1'
+  ${If} $1 >= ${NSIS_MAX_STRLEN}
+    SetErrors
+  ${Else}
+    System::Call 'user32::GetWindowTextW(p $mui.DirectoryPage.Directory, w .r0, i ${NSIS_MAX_STRLEN})'
+    Push $0
+    Call SetInstallDirectory
+  ${EndIf}
+  ${IfNot} ${Errors}
+    ; WM_SETTEXT also refreshes NSIS's path/disk-space status synchronously.
+    SendMessage $mui.DirectoryPage.Directory ${WM_SETTEXT} 0 "STR:$INSTDIR"
+    GetInstDirError $1
+    ${If} $1 != 0
+      SetErrors
+    ${EndIf}
+  ${EndIf}
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "$(InvalidPath)"
+    Pop $1
+    Pop $0
+    Abort
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
 
 ; NSIS 3's Unicode System plugin is 32-bit, PROCESSENTRY32W is 556 bytes.
 ; The uninstall manifest is a static file whitelist. Files added by later in-app ZIP/patch
@@ -90,6 +331,7 @@ loop:
   System::Call '*$1(i, i, i.r4)'
   System::Call '*$1(i, i, i, p, i, i, i, i, i, &w260.r2)'
   StrCmp $2 "MaaPetit.exe" found
+  StrCmp $2 "maapetitd.exe" found
   StrCmp $INSTDIR "" next
   StrCmp $2 "python.exe" inspect_python
   StrCmp $2 "pythonw.exe" inspect_python
@@ -109,7 +351,9 @@ inspect_python:
   System::Call 'kernel32::QueryFullProcessImageNameW(p r5, i 0, p r6, p r7) i.r8'
   StrCmp $8 0 free_python_length
   System::Call '*$6(&w520.r9)'
-  GetFullPathName $R0 "$INSTDIR"
+  Push "$INSTDIR"
+  Call ${PREFIX}NormalizePath
+  Pop $R0
   StrCmp $R0 "" free_python_length
   StrLen $R2 $R0
   IntOp $R2 $R2 - 1
@@ -159,6 +403,12 @@ Function .onInit
   ${If} $0 == 4
     StrCpy $LANGUAGE ${LANG_SIMPCHINESE}
   ${EndIf}
+  Call InitInstallDirectory
+  ${If} ${Errors}
+    MessageBox MB_OK|MB_ICONSTOP "$(InvalidPath)" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   Call CheckRunning
 FunctionEnd
 Function .onVerifyInstDir
@@ -178,7 +428,7 @@ Section "$(Core)" SEC_CORE
     SetErrorLevel 1
     Abort
   ${EndIf}
-  ; Generated from a clean stage; never installs config/cache/logs/debug.
+  ; Generated from a clean stage; never installs config/cache/logs/debug/debug_exports.
   !include "${INSTALL_FILES}"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -202,6 +452,80 @@ Section /o "$(Desktop)" SEC_DESKTOP
   CreateShortcut "$DESKTOP\MaaPetit.lnk" "$INSTDIR\MaaPetit.exe"
 SectionEnd
 
+Function un.CleanLegacyRunKeys
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $5 0
+  ${If} ${Errors}
+    StrCpy $5 1
+  ${EndIf}
+  ${If} $R6 != ""
+    StrCpy $0 "$R6\MaaPetit.exe"
+    StrCpy $1 "mxu"
+  clean_run_loop:
+    ClearErrors
+    ReadRegStr $2 HKCU "${RUN_REG_KEY}" "$1"
+    ${IfNot} ${Errors}
+    ${AndIf} $2 != ""
+      StrCpy $3 $2 1 0
+      ${If} $3 == '$\"'
+        StrCpy $4 1
+      find_closing_quote:
+        StrCpy $3 $2 1 $4
+        ${If} $3 == ""
+          Goto clean_run_next
+        ${EndIf}
+        ${If} $3 != '$\"'
+          IntOp $4 $4 + 1
+          Goto find_closing_quote
+        ${EndIf}
+        IntOp $4 $4 - 1
+        ${If} $4 > 0
+          StrCpy $3 $2 $4 1
+          Push $3
+          Call un.NormalizePath
+          Pop $3
+          ${If} $3 != ""
+          ${AndIf} $3 == $0
+            DeleteRegValue HKCU "${RUN_REG_KEY}" "$1"
+          ${EndIf}
+        ${EndIf}
+      ${Else}
+        StrLen $4 $0
+        StrCpy $3 $2 $4 0
+        ${If} $3 == $0
+          StrCpy $3 $2 1 $4
+          ${If} $3 == ""
+          ${OrIf} $3 == " "
+          ${OrIf} $3 == "$\t"
+            DeleteRegValue HKCU "${RUN_REG_KEY}" "$1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  clean_run_next:
+    ${If} $1 S== "mxu"
+      StrCpy $1 "MXU"
+      Goto clean_run_loop
+    ${EndIf}
+  ${EndIf}
+  ${If} $5 = 1
+    SetErrors
+  ${Else}
+    ClearErrors
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 Function un.onInit
   SetRegView 64
   SetShellVarContext current
@@ -213,25 +537,113 @@ Function un.onInit
     Abort
 FunctionEnd
 Section "Uninstall"
-  ; Delete only the installed runtime manifest, not arbitrary user files.
+  ; 1. Re-check running processes to close TOCTOU window after confirm page.
+  Call un.CheckRunning
+  ; 2. Normalize $INSTDIR into $R6.
+  Push "$INSTDIR"
+  Call un.NormalizePath
+  Pop $R6
+  ; 3. Initialize state flags and ask whether to remove user data.
+  StrCpy $R8 1
+  StrCpy $R5 0
+  ${IfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(KeepData)" /SD IDNO IDNO keep_data_choice_done
+    StrCpy $R8 0
+  keep_data_choice_done:
+  ${EndIf}
+  ; 4. Credential cleanup guard: only the registered primary installation may clear shared OS credentials.
+  ; ReadRegStr leaves the destination register untouched when the value is missing,
+  ; so clear it and check the error flag before normalizing (NormalizePath of an
+  ; empty string would resolve to the current directory, not to nothing).
+  StrCpy $R7 0
+  ${If} $R6 != ""
+    StrCpy $0 ""
+    ClearErrors
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+    ${IfNot} ${Errors}
+    ${AndIf} $0 != ""
+      Push $0
+      Call un.NormalizePath
+      Pop $0
+      ${If} $0 != ""
+      ${AndIf} $0 == $R6
+        StrCpy $R7 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; 5. Run maintenance cleanup before deleting MaaPetit.exe and manifest files.
+  ${If} $R6 != ""
+    IfFileExists "$INSTDIR\MaaPetit.exe" 0 missing_main_exe
+      StrCpy $0 1
+      ClearErrors
+      ${If} ${Silent}
+        ExecWait '"$INSTDIR\MaaPetit.exe" --uninstall-cleanup --install-dir "$R6" --project "${APP_PROJECT}" --no-elevation' $0
+      ${ElseIf} $R8 == 0
+      ${AndIf} $R7 == 1
+        ExecWait '"$INSTDIR\MaaPetit.exe" --uninstall-cleanup --install-dir "$R6" --project "${APP_PROJECT}" --clear-credentials' $0
+      ${Else}
+        ExecWait '"$INSTDIR\MaaPetit.exe" --uninstall-cleanup --install-dir "$R6" --project "${APP_PROJECT}"' $0
+      ${EndIf}
+      ${If} ${Errors}
+      ${OrIf} $0 != 0
+        StrCpy $R5 1
+        ClearErrors
+      ${EndIf}
+      Goto cleanup_helper_done
+    missing_main_exe:
+      StrCpy $R5 1
+    cleanup_helper_done:
+    ${If} $R5 == 1
+      Call un.CleanLegacyRunKeys
+      ${IfNot} ${Silent}
+        MessageBox MB_OK|MB_ICONEXCLAMATION "$(CleanupWarning)"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; 6. Delete only the installed runtime manifest, not arbitrary user files.
   !include "${UNINSTALL_FILES}"
   Delete "$SMPROGRAMS\MaaPetit\MaaPetit.lnk"
   RMDir "$SMPROGRAMS\MaaPetit"
   Delete "$DESKTOP\MaaPetit.lnk"
   Delete "$INSTDIR\Uninstall.exe"
+  ; 7. Delete runtime data directories only when user opted in interactively.
   IfSilent keep_data
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(KeepData)" /SD IDNO IDNO keep_data
+  StrCmp $R8 1 keep_data
   RMDir /r "$INSTDIR\config"
   RMDir /r "$INSTDIR\cache"
   RMDir /r "$INSTDIR\logs"
   RMDir /r "$INSTDIR\debug"
+  RMDir /r "$INSTDIR\debug_exports"
 keep_data:
-  ; A portable copy must not remove another installation's registry entry.
+  ; 8. A portable copy must not remove another installation's registry entry.
+  ; Same rule as step 4: clear the register and honor the read error before normalizing.
+  StrCpy $0 ""
+  ClearErrors
   ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-  StrCmp $0 $INSTDIR 0 +2
-    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 != ""
+    Push $0
+    Call un.NormalizePath
+    Pop $0
+    ${If} $R6 != ""
+    ${AndIf} $0 != ""
+    ${AndIf} $0 == $R6
+      DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 ""
+  ClearErrors
   ReadRegStr $0 HKCU "Software\MaaPetit" "InstallDir"
-  StrCmp $0 $INSTDIR 0 +2
-    DeleteRegKey HKCU "Software\MaaPetit"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 != ""
+    Push $0
+    Call un.NormalizePath
+    Pop $0
+    ${If} $R6 != ""
+    ${AndIf} $0 != ""
+    ${AndIf} $0 == $R6
+      DeleteRegKey HKCU "Software\MaaPetit"
+    ${EndIf}
+  ${EndIf}
   RMDir "$INSTDIR"
 SectionEnd
